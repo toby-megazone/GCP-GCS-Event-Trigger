@@ -24,9 +24,12 @@ Eventarc 및 Cloud Run Functions를 사용하여 Cloud Storage에서 이벤트 �
 ```
 GCP-GCS-Event-Trigger/
 ├── README.md
+├── .env.example          # 환경변수 예시
+├── .gitignore
+├── deployment-log.md     # 배포 실습 기록 및 트러블슈팅
 └── thumbnail/
-    ├── package.json    # Node.js 의존성 정의
-    └── index.js        # Cloud Run Function 메인 로직
+    ├── package.json      # Node.js 의존성 정의
+    └── index.js          # Cloud Run Function 메인 로직
 ```
 
 ## 처리 흐름
@@ -46,15 +49,16 @@ GCP-GCS-Event-Trigger/
 
 ```bash
 export PROJECT_ID=$(gcloud config get-value project)
-export PROJECT_NAME=$(gcloud config get-value project)
 export PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
 export REGION=us-east1
 export UPLOAD_BUCKET_NAME=menu-item-uploads-$PROJECT_ID
 export UPLOAD_BUCKET=gs://menu-item-uploads-$PROJECT_ID
 export BUCKET_THUMBNAILS=gs://menu-item-thumbnails-$PROJECT_ID
-export MENU_SERVICE_NAME=menu-service
-export USER_EMAIL=$(gcloud config list account --format "value(core.account)")
+export CF_SERVICE_ACCOUNT=thumbnail-service-sa
+export MENU_SERVICE_URL=https://your-menu-service-url  # Menu Service 없으면 임시값 사용
 ```
+
+> **주의:** Cloud Shell 세션이 재시작되면 환경변수가 초기화됩니다. `~/.bashrc`에 등록해두면 자동으로 불러옵니다.
 
 ### 2. API 활성화
 
@@ -68,23 +72,20 @@ gcloud services enable \
     eventarc.googleapis.com \
     artifactregistry.googleapis.com \
     run.googleapis.com \
+    compute.googleapis.com \
     --quiet
 ```
 
 ### 3. Cloud Storage 버킷 생성
 
 ```bash
-gsutil mb -p $PROJECT_ID -l $REGION $UPLOAD_BUCKET
-gsutil mb -p $PROJECT_ID -l $REGION $BUCKET_THUMBNAILS
-
-gsutil iam ch allUsers:objectViewer $UPLOAD_BUCKET
-gsutil iam ch allUsers:objectViewer $BUCKET_THUMBNAILS
+gcloud storage buckets create gs://menu-item-uploads-$PROJECT_ID --location=$REGION
+gcloud storage buckets create gs://menu-item-thumbnails-$PROJECT_ID --location=$REGION
 ```
 
 ### 4. 서비스 계정 구성
 
 ```bash
-export CF_SERVICE_ACCOUNT=thumbnail-service-sa
 gcloud iam service-accounts create ${CF_SERVICE_ACCOUNT}
 
 gcloud projects add-iam-policy-binding $PROJECT_ID \
@@ -103,6 +104,16 @@ gcloud projects add-iam-policy-binding $PROJECT_ID \
   --member "serviceAccount:${CF_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com" \
   --role "roles/eventarc.eventReceiver"
 
+# Cloud Build 권한 (기본 Compute 서비스 계정이 없는 프로젝트에서 필요)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member "serviceAccount:${CF_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role "roles/cloudbuild.builds.builder"
+
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member "serviceAccount:${CF_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --role "roles/logging.logWriter"
+
+# GCS 서비스 계정에 Pub/Sub 발행 권한
 GCS_SERVICE_ACCOUNT=$(gsutil kms serviceaccount -p $PROJECT_NUMBER)
 
 gcloud projects add-iam-policy-binding $PROJECT_NUMBER \
@@ -111,6 +122,8 @@ gcloud projects add-iam-policy-binding $PROJECT_NUMBER \
 ```
 
 ### 5. Cloud Run Function 배포
+
+2세대 Cloud Run Functions는 내부적으로 Cloud Run 위에서 동작합니다. `--function` 옵션으로 Functions Framework 진입점을 지정합니다.
 
 ```bash
 gcloud beta run deploy process-thumbnails \
@@ -121,6 +134,7 @@ gcloud beta run deploy process-thumbnails \
     --no-allow-unauthenticated \
     --project=$PROJECT_ID \
     --service-account="${CF_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --build-service-account="projects/${PROJECT_ID}/serviceAccounts/${CF_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com" \
     --set-env-vars=BUCKET_THUMBNAILS=$BUCKET_THUMBNAILS,MENU_SERVICE_URL=$MENU_SERVICE_URL \
     --max-instances=1 \
     --quiet
@@ -128,7 +142,19 @@ gcloud beta run deploy process-thumbnails \
 
 ### 6. Eventarc 트리거 생성
 
+트리거 생성 전에 Eventarc 서비스 계정에 버킷 접근 권한을 부여해야 합니다.
+
 ```bash
+# Eventarc 서비스 계정에 권한 부여
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-eventarc.iam.gserviceaccount.com" \
+    --role "roles/eventarc.serviceAgent"
+
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-eventarc.iam.gserviceaccount.com" \
+    --role "roles/storage.admin"
+
+# 트리거 생성
 gcloud eventarc triggers create process-thumbnails-trigger \
     --location=$REGION \
     --destination-run-service=process-thumbnails \
@@ -138,12 +164,14 @@ gcloud eventarc triggers create process-thumbnails-trigger \
     --service-account="${CF_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com"
 ```
 
+> 권한 오류가 나면 1~2분 기다렸다가 재시도합니다.
+
 ### 7. 테스트
 
 upload 버킷에 이미지를 업로드하여 테스트:
 
 ```bash
-gsutil cp <이미지파일>.jpg $UPLOAD_BUCKET
+gcloud storage cp <이미지파일>.jpg gs://menu-item-uploads-$PROJECT_ID
 ```
 
 Cloud Run 로그에서 처리 결과 확인:
@@ -155,5 +183,6 @@ gcloud logging read "resource.type=cloud_run_revision AND resource.labels.servic
 ## 참고
 
 - [Codelab: Eventarc 및 Cloud Run Functions를 사용하여 Cloud Storage에서 이벤트 처리 트리거](https://codelabs.developers.google.com/triggering-cloud-functions-from-cloud-storage?hl=ko)
-- [Cloud Storage 클라이언트 라이브러리](https://cloud.google.com/storage/docs/reference/libraries)
-- [Vision API 문서](https://cloud.google.com/vision/docs)
+- [배포 실습 기록 및 트러블슈팅](deployment-log.md)
+- [Cloud Run Functions 2세대 문서](https://cloud.google.com/functions/docs/concepts/version-comparison)
+- [Eventarc 트리거 문서](https://cloud.google.com/eventarc/docs/run/create-trigger-storage-gcloud)
